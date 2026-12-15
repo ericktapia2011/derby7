@@ -1,0 +1,1047 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Derby Gallos — Gestión de Peleas</title>
+<meta name="claude:search" content="Aplicación web para organizar derbys de gallos de pelea. Registra el pesaje de cada gallo (galpón, propietario, código, peso en libras y kilogramos, color), permite pactar peleas con apuestas por lado y total, registrar el ganador y el tiempo de cada pelea, y exportar en PDF la lista de peleas pactadas y el resumen final con cuadro de posiciones y mejores tiempos. Tiene roles Administrador, Editor y Lector; el administrador crea eventos, asigna eventos a editores y puede bloquear usuarios. Similar al software CRISEGA-Derby.">
+<script src="https://cdn.tailwindcss.com"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.8.2/jspdf.plugin.autotable.min.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.5/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.5/firebase-firestore-compat.js"></script>
+<style>
+  :root { --brand:#9b1c1c; --brand2:#c2410c; --gold:#d4a017; }
+  body{font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;background:#f6f4ef;color:#1f2937;}
+  .brand-bg{background:linear-gradient(135deg,#7f1313,#9b1c1c 55%,#b45309);}
+  .tab-active{background:#9b1c1c;color:#fff;}
+  .tab{transition:all .15s;}
+  table{border-collapse:collapse;}
+  .zebra tbody tr:nth-child(odd){background:#fff;}
+  .zebra tbody tr:nth-child(even){background:#faf7f0;}
+  input,select{outline:none;}
+  input:focus,select:focus{border-color:#9b1c1c;box-shadow:0 0 0 2px rgba(155,28,28,.15);}
+  .btn{display:inline-flex;align-items:center;gap:.4rem;border-radius:.5rem;font-weight:600;transition:all .15s;}
+  .btn-primary{background:#9b1c1c;color:#fff;}
+  .btn-primary:hover{background:#7f1313;}
+  .btn-ghost{background:#fff;border:1px solid #e5e7eb;color:#374151;}
+  .btn-ghost:hover{background:#f9fafb;}
+  .badge{font-size:.7rem;font-weight:700;padding:.15rem .5rem;border-radius:9999px;}
+  .card{background:#fff;border:1px solid #ece7dd;border-radius:.75rem;box-shadow:0 1px 2px rgba(0,0,0,.04);}
+  ::-webkit-scrollbar{height:10px;width:10px}::-webkit-scrollbar-thumb{background:#d6cfc1;border-radius:9px}
+  .spin{width:40px;height:40px;border:4px solid #e5e7eb;border-top-color:#9b1c1c;border-radius:50%;animation:sp 1s linear infinite}
+  @keyframes sp{to{transform:rotate(360deg)}}
+</style>
+</head>
+<body>
+<div id="root"></div>
+
+<script>
+/* ============================================================
+   DERBY GALLOS — App de gestión de peleas
+   Almacenamiento: capability "db" (nube compartida)
+   PDF: jsPDF + autotable + capability "downloads"
+   Identidad: capability "user"
+   ============================================================ */
+(function(){
+  "use strict";
+
+  // ---------- utilidades ----------
+  const $ = (s,el=document)=>el.querySelector(s);
+  const root = document.getElementById('root');
+  const esc = s => String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const nid = () => Date.now().toString(36)+Math.random().toString(36).slice(2,7);
+  const fmtMoney = n => (isFinite(n)?Number(n):0).toLocaleString('es-PE',{minimumFractionDigits:0,maximumFractionDigits:2});
+  async function sha256(str){
+    const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(str));
+    return [...new Uint8Array(buf)].map(b=>b.toString(16).padStart(2,'0')).join('');
+  }
+  function secsToMMSS(s){ s=Math.max(0,Math.round(Number(s)||0)); const m=Math.floor(s/60); const ss=s%60; return String(m).padStart(2,'0')+':'+String(ss).padStart(2,'0'); }
+  function mmssToSecs(str){ if(str==null) return 0; str=String(str).trim(); if(/^\d+$/.test(str)) return parseInt(str,10); const m=str.match(/^(\d+):(\d{1,2})$/); if(m) return parseInt(m[1],10)*60+parseInt(m[2],10); return NaN; }
+  // Convierte peso libras.onzas (ej "3.07" = 3 lb 7 oz) a kilogramos
+  function lbozToKg(v){
+    v=String(v==null?'':v).trim(); if(!v) return null;
+    let lb=0, oz=0;
+    if(v.indexOf('.')>=0){ const p=v.split('.'); lb=parseInt(p[0]||'0',10)||0; oz=parseInt(p[1]||'0',10)||0; }
+    else { lb=parseInt(v,10)||0; }
+    const kg = lb*0.45359237 + oz*0.028349523;
+    return Math.round(kg*1000)/1000;
+  }
+  function pesoTxt(o){
+    const lb=(o&&o.peso)?String(o.peso):'';
+    const kg=(o&&o.pesoKg!=null&&o.pesoKg!=='')?(Number(o.pesoKg).toFixed(2)+' kg'):'';
+    if(lb&&kg) return lb+' lb · '+kg;
+    if(lb) return lb+' lb'; if(kg) return kg; return '—';
+  }
+  function pesoCompact(o){
+    const lb=(o&&o.peso)?String(o.peso):'';
+    const kg=(o&&o.pesoKg!=null&&o.pesoKg!=='')?(Number(o.pesoKg).toFixed(2)+'kg'):'';
+    return [lb?lb+'lb':'',kg].filter(Boolean).join(' / ')||'—';
+  }
+
+  // ---------- estado ----------
+  const S = {
+    db:null, user:null, downloads:null, ready:false,
+    session: null,               // {username, role}
+    accounts: [],                // solo admin
+    events: [], activeEventId: null,
+    gallos: [], peleas: [],
+    view: 'pesaje',
+    unsub: { accounts:null, events:null, gallos:null, peleas:null },
+  };
+  const ROLE_LABEL = {admin:'Administrador', editor:'Editor', lector:'Lector'};
+  const ROLE_COLOR = {admin:'#9b1c1c', editor:'#b45309', lector:'#1d4ed8'};
+  const COLORS = ['Giro','Ajiseco','Ajiseco Negro','Ajiseco Amarillo','Moro','Carmelo','Cenizo','Colorado','Canela','Amarillo','Blanco','Negro','Pinto','Gallino','Gallino Tabaco','Gallino Negro'];
+
+  const can = {
+    get admin(){ return S.session && S.session.role==='admin'; }
+  };
+  // ¿Puede el usuario editar los datos del evento ACTIVO?
+  function canEditActive(){
+    const e=activeEvent(); if(!e||!S.session) return false;
+    if(S.session.role==='admin') return true;
+    if(S.session.role==='editor') return Array.isArray(e.editors) && e.editors.includes(S.session.id);
+    return false;
+  }
+  // Eventos visibles según el rol (editor solo ve los asignados)
+  function visibleEvents(){
+    if(S.session && S.session.role==='editor') return S.events.filter(e=>Array.isArray(e.editors) && e.editors.includes(S.session.id));
+    return S.events;
+  }
+
+  // ---------- configuración de Firebase ----------
+  const firebaseConfig = {
+    apiKey: "AIzaSyARkJjQrgclW6duWsCiwfYQogSrT6wI4uw",
+    authDomain: "derby7-949d7.firebaseapp.com",
+    projectId: "derby7-949d7",
+    storageBucket: "derby7-949d7.firebasestorage.app",
+    messagingSenderId: "773650667680",
+    appId: "1:773650667680:web:88ed8289fcac41f2a111c5"
+  };
+
+  // ---------- capacidades (Firebase) ----------
+  async function initCaps(){
+    try{
+      if(!firebase.apps.length) firebase.initializeApp(firebaseConfig);
+      S.db = firebase.firestore();
+    }catch(e){ console.error('Firebase', e); S.db=null; }
+    S.user = null;
+    // Descarga de archivos en un navegador normal (reemplaza la capacidad "downloads" de Claude)
+    S.downloads = {
+      save: async ({filename, data})=>{
+        const url = URL.createObjectURL(data);
+        const a = document.createElement('a');
+        a.href = url; a.download = filename;
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(()=>URL.revokeObjectURL(url), 3000);
+      }
+    };
+    S.ready = true;
+  }
+  // Crea la cuenta admin inicial si la base de datos está vacía
+  async function ensureSeed(){
+    try{
+      const snap = await acc('admin').get();
+      if(!snap.exists){
+        const pass = await sha256('admin123');
+        await acc('admin').set({username:'admin', role:'admin', pass, blocked:false, createdAt:Date.now(), by:'system'});
+      }
+    }catch(e){ console.warn('seed', e); }
+  }
+
+  // ---------- helpers de db ----------
+  const acc = (id)=>S.db.doc('accounts/'+id);
+  const accCol = ()=>S.db.collection('accounts');
+  const evCol = ()=>S.db.collection('events');
+  const ev = (id)=>S.db.doc('events/'+id);
+  const galloCol = (eid)=>S.db.collection('events/'+eid+'/gallos');
+  const gallo = (eid,gid)=>S.db.doc('events/'+eid+'/gallos/'+gid);
+  const peleaCol = (eid)=>S.db.collection('events/'+eid+'/peleas');
+  const pelea = (eid,pid)=>S.db.doc('events/'+eid+'/peleas/'+pid);
+
+  // ============================================================
+  //  ARRANQUE
+  // ============================================================
+  renderLoading('Conectando con el almacenamiento compartido…');
+  (async function boot(){
+    await initCaps();
+    if(!S.db){ renderNoDb(); return; }
+    await ensureSeed();
+    try{
+      const raw = sessionStorage.getItem('derby.session');
+      if(raw){
+        const sv = JSON.parse(raw);
+        const snap = await acc(sv.id).get();
+        if(snap.exists){
+          const d=snap.data();
+          if(d.blocked){ try{sessionStorage.removeItem('derby.session');}catch(_){} }
+          else { S.session={id:sv.id, username:d.username, role:d.role}; }
+        }
+      }
+    }catch(e){}
+    S.activeEventId = localStorage.getItem('derby.activeEvent') || null;
+    if(S.session){ startApp(); } else { renderLogin(); }
+  })();
+
+  // ============================================================
+  //  LOGIN
+  // ============================================================
+  function renderLoading(msg){
+    root.innerHTML = `<div class="min-h-screen flex items-center justify-center">
+      <div class="text-center"><div class="spin mx-auto mb-4"></div><p class="text-gray-500">${esc(msg)}</p></div></div>`;
+  }
+  function renderNoDb(){
+    root.innerHTML = `<div class="min-h-screen flex items-center justify-center p-6">
+      <div class="card max-w-md w-full p-7 text-center">
+        <div class="text-4xl mb-3">🐓</div>
+        <h1 class="text-xl font-bold mb-2">Sin conexión con la base de datos</h1>
+        <p class="text-gray-600 text-sm mb-4">No se pudo conectar con el servidor. Revisa tu conexión a internet e inténtalo de nuevo en unos segundos.</p>
+        <button onclick="location.reload()" class="btn btn-primary px-4 py-2">Reintentar</button>
+      </div></div>`;
+  }
+  function renderLogin(){
+    root.innerHTML = `
+    <div class="min-h-screen flex items-center justify-center p-6">
+      <div class="w-full max-w-sm">
+        <div class="text-center mb-6">
+          <img src="logo.png" alt="DERBY7 — Sistema de Combates" class="mx-auto w-60 max-w-full">
+          <p class="text-gray-500 text-sm mt-1">Gestión de peleas y apuestas</p>
+        </div>
+        <form id="loginForm" class="card p-6 space-y-4">
+          <div><label class="block text-xs font-semibold text-gray-600 mb-1">Usuario</label>
+            <input id="lgUser" autocomplete="username" class="w-full border rounded-lg px-3 py-2" placeholder="usuario" required></div>
+          <div><label class="block text-xs font-semibold text-gray-600 mb-1">Contraseña</label>
+            <input id="lgPass" type="password" autocomplete="current-password" class="w-full border rounded-lg px-3 py-2" placeholder="••••••••" required></div>
+          <p id="lgErr" class="text-sm text-red-600 hidden"></p>
+          <button class="btn btn-primary w-full py-2.5 justify-center">Ingresar</button>
+        </form>
+        <p class="text-center text-xs text-gray-400 mt-4">Cuenta inicial: <b>admin</b> / <b>admin123</b></p>
+      </div>
+    </div>`;
+    $('#loginForm').addEventListener('submit', doLogin);
+  }
+  async function doLogin(e){
+    e.preventDefault();
+    const err = $('#lgErr'); err.classList.add('hidden');
+    const u = $('#lgUser').value.trim().toLowerCase();
+    const p = $('#lgPass').value;
+    if(!u||!p) return;
+    const btn = e.target.querySelector('button'); btn.disabled=true; btn.textContent='Verificando…';
+    try{
+      const snap = await acc(u).get();
+      if(!snap.exists){ throw new Error('Usuario o contraseña incorrectos'); }
+      const d = snap.data();
+      if(d.blocked){ throw new Error('Tu acceso está bloqueado. Contacta al administrador.'); }
+      const h = await sha256(p);
+      if(h !== d.pass){ throw new Error('Usuario o contraseña incorrectos'); }
+      S.session = { id:u, username:d.username, role:d.role };
+      try{ sessionStorage.setItem('derby.session', JSON.stringify({id:u})); }catch(_){}
+      startApp();
+    }catch(ex){
+      err.textContent = ex.message || 'No se pudo iniciar sesión';
+      err.classList.remove('hidden');
+      btn.disabled=false; btn.textContent='Ingresar';
+    }
+  }
+  function logout(){
+    try{ sessionStorage.removeItem('derby.session'); }catch(_){}
+    Object.values(S.unsub).forEach(f=>{ try{f&&f();}catch(_){} });
+    S.unsub={accounts:null,events:null,gallos:null,peleas:null};
+    S.session=null; S.accounts=[]; S.events=[]; S.gallos=[]; S.peleas=[];
+    renderLogin();
+  }
+
+  // ============================================================
+  //  APP PRINCIPAL
+  // ============================================================
+  function startApp(){
+    renderShell();
+    subscribeEvents();
+    if(S.session.role==='admin') subscribeAccounts();
+    if(S.activeEventId) selectEvent(S.activeEventId,false);
+    renderView();
+  }
+  function navItems(){
+    const items = [
+      {k:'pesaje', t:'Pesaje / Gallos', i:'⚖️'},
+      {k:'pactadas', t:'Peleas pactadas', i:'🤝'},
+      {k:'resultados', t:'Resultados', i:'🏁'},
+      {k:'resumen', t:'Resumen', i:'🏆'},
+      {k:'eventos', t:'Eventos', i:'📅'},
+    ];
+    if(S.session.role==='admin') items.push({k:'usuarios', t:'Usuarios', i:'👤'});
+    return items;
+  }
+  function renderShell(){
+    const r = S.session.role;
+    root.innerHTML = `
+    <div class="min-h-screen flex flex-col">
+      <header class="brand-bg text-white">
+        <div class="max-w-6xl mx-auto px-4 py-3 flex items-center gap-3 flex-wrap">
+          <div class="bg-white rounded-lg px-2.5 py-1 flex items-center shadow-sm"><img src="logo.png" alt="DERBY7" class="h-10"></div>
+          <div class="flex-1"></div>
+          <div id="evSelectWrap" class="flex items-center gap-2"></div>
+          <div class="flex items-center gap-2">
+            <span class="badge" style="background:#fff;color:${ROLE_COLOR[r]}">${esc(ROLE_LABEL[r])}</span>
+            <span class="text-sm opacity-90">${esc(S.session.username)}</span>
+            <button id="logoutBtn" class="btn btn-ghost text-sm px-3 py-1.5">Salir</button>
+          </div>
+        </div>
+        <nav class="bg-black/10">
+          <div class="max-w-6xl mx-auto px-2 flex gap-1 overflow-x-auto">
+            ${navItems().map(n=>`<button data-nav="${n.k}" class="tab px-4 py-2.5 text-sm font-semibold whitespace-nowrap rounded-t-lg ${S.view===n.k?'tab-active':'text-white/90 hover:bg-white/10'}">${n.i} ${esc(n.t)}</button>`).join('')}
+          </div>
+        </nav>
+      </header>
+      <main id="main" class="flex-1 max-w-6xl w-full mx-auto px-4 py-6"></main>
+      <footer class="text-center text-xs text-gray-400 py-4">DERBY7 · Sistema de Combates · datos guardados en la nube compartida</footer>
+    </div>`;
+    $('#logoutBtn').addEventListener('click', logout);
+    root.querySelectorAll('[data-nav]').forEach(b=>b.addEventListener('click',()=>{ S.view=b.dataset.nav; renderShell(); renderView(); }));
+    renderEventSelector();
+  }
+  function renderEventSelector(){
+    const wrap = $('#evSelectWrap'); if(!wrap) return;
+    const evs = visibleEvents();
+    if(!evs.length){ wrap.innerHTML = `<span class="text-sm text-white/80">${S.session&&S.session.role==='editor'?'Sin eventos asignados':'Sin eventos'}</span>`; return; }
+    wrap.innerHTML = `<select id="evSelect" class="text-gray-800 rounded-lg px-2 py-1.5 text-sm font-semibold max-w-[220px]">
+      ${evs.map(e=>`<option value="${esc(e.id)}" ${e.id===S.activeEventId?'selected':''}>${esc(e.name)}</option>`).join('')}
+    </select>`;
+    $('#evSelect').addEventListener('change',ev2=>selectEvent(ev2.target.value,true));
+  }
+  function activeEvent(){ return S.events.find(e=>e.id===S.activeEventId) || null; }
+
+  // ============================================================
+  //  SUSCRIPCIONES
+  // ============================================================
+  function subscribeEvents(){
+    if(S.unsub.events) return;
+    try{
+      S.unsub.events = evCol().orderBy('createdAt','desc').onSnapshot(snap=>{
+        S.events = snap.docs.map(d=>({id:d.id,...d.data()}));
+        const evs = visibleEvents();
+        if(S.activeEventId && !evs.find(e=>e.id===S.activeEventId)){ selectEvent(evs.length?evs[0].id:null,false); }
+        else if(!S.activeEventId && evs.length){ selectEvent(evs[0].id,false); }
+        renderEventSelector();
+        if(['resumen','pactadas','resultados','eventos','pesaje'].includes(S.view)) renderView();
+      }, err=>console.warn('events',err));
+    }catch(e){ console.warn(e); }
+  }
+  function subscribeAccounts(){
+    if(S.unsub.accounts) return;
+    try{
+      S.unsub.accounts = accCol().onSnapshot(snap=>{
+        S.accounts = snap.docs.map(d=>({id:d.id,...d.data()}));
+        if(S.view==='usuarios') renderUsuariosList();
+        if(S.view==='eventos') renderEventosList();
+      }, err=>console.warn('accounts',err));
+    }catch(e){ console.warn(e); }
+  }
+  function subscribeEventData(eid){
+    ['gallos','peleas'].forEach(k=>{ if(S.unsub[k]){ try{S.unsub[k]();}catch(_){ } S.unsub[k]=null; } });
+    S.gallos=[]; S.peleas=[];
+    if(!eid) return;
+    try{
+      S.unsub.gallos = galloCol(eid).onSnapshot(snap=>{
+        S.gallos = snap.docs.map(d=>({id:d.id,...d.data()})).sort((a,b)=>(a.createdAt||0)-(b.createdAt||0));
+        if(S.view==='pesaje') renderGallosList();
+        if(S.view==='pactadas') renderPactadasForm();
+      }, e=>console.warn('gallos',e));
+      S.unsub.peleas = peleaCol(eid).onSnapshot(snap=>{
+        S.peleas = snap.docs.map(d=>({id:d.id,...d.data()})).sort((a,b)=>(a.orden||0)-(b.orden||0));
+        if(S.view==='pactadas') renderPactadasList();
+        if(S.view==='resultados') renderResultadosList();
+        if(S.view==='resumen') renderView();
+        if(S.view==='pesaje') renderGallosList();
+      }, e=>console.warn('peleas',e));
+    }catch(e){ console.warn(e); }
+  }
+  function selectEvent(eid, rerender){
+    S.activeEventId = eid;
+    try{ localStorage.setItem('derby.activeEvent', eid||''); }catch(_){}
+    subscribeEventData(eid);
+    renderEventSelector();
+    if(rerender) renderView();
+  }
+
+  // ============================================================
+  //  VISTAS
+  // ============================================================
+  function renderView(){
+    const m = $('#main'); if(!m) return;
+    switch(S.view){
+      case 'pesaje': return viewPesaje(m);
+      case 'pactadas': return viewPactadas(m);
+      case 'resultados': return viewResultados(m);
+      case 'resumen': return viewResumen(m);
+      case 'eventos': return viewEventos(m);
+      case 'usuarios': return viewUsuarios(m);
+    }
+  }
+  function needEvent(m){
+    let msg, showBtn=false;
+    if(can.admin){ msg='Ve a <b>Eventos</b> para crear o elegir uno.'; showBtn=true; }
+    else if(S.session.role==='editor'){ msg='No tienes eventos asignados. Pide a un administrador que te asigne uno.'; }
+    else { msg='Aún no hay un evento disponible para mostrar.'; }
+    m.innerHTML = `<div class="card p-8 text-center">
+      <div class="text-3xl mb-2">📅</div>
+      <p class="font-semibold">No hay un evento seleccionado.</p>
+      <p class="text-gray-500 text-sm mt-1">${msg}</p>
+      ${showBtn?`<button id="goEv" class="btn btn-primary px-4 py-2 mt-4">Ir a Eventos</button>`:''}
+    </div>`;
+    const b=$('#goEv'); if(b) b.addEventListener('click',()=>{S.view='eventos';renderShell();renderView();});
+  }
+  function sectionTitle(t, sub){
+    return `<div class="mb-4"><h2 class="text-xl font-bold" style="color:var(--brand)">${esc(t)}</h2>${sub?`<p class="text-gray-500 text-sm">${esc(sub)}</p>`:''}</div>`;
+  }
+
+  // ---------- PESAJE / GALLOS ----------
+  function viewPesaje(m){
+    const e = activeEvent(); if(!e) return needEvent(m);
+    const editable = canEditActive();
+    m.innerHTML = `
+      ${sectionTitle('Pesaje de gallos', e.name)}
+      ${editable?`
+      <form id="galloForm" class="card p-4 mb-5 grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+        <div class="sm:col-span-3"><label class="block text-xs font-semibold text-gray-600 mb-1">Galpón</label>
+          <input id="gGalpon" class="w-full border rounded-lg px-3 py-2" placeholder="Nombre del galpón" required></div>
+        <div class="sm:col-span-3"><label class="block text-xs font-semibold text-gray-600 mb-1">Propietario</label>
+          <input id="gProp" class="w-full border rounded-lg px-3 py-2" placeholder="Nombre del propietario"></div>
+        <div class="sm:col-span-2"><label class="block text-xs font-semibold text-gray-600 mb-1">Código</label>
+          <input id="gPlaca" class="w-full border rounded-lg px-3 py-2" placeholder="Nº"></div>
+        <div class="sm:col-span-2"><label class="block text-xs font-semibold text-gray-600 mb-1">Peso (lb.oz)</label>
+          <input id="gPeso" class="w-full border rounded-lg px-3 py-2" placeholder="3.07" inputmode="decimal" required></div>
+        <div class="sm:col-span-2"><label class="block text-xs font-semibold text-gray-600 mb-1">Peso (kg)</label>
+          <input id="gPesoKg" class="w-full border rounded-lg px-3 py-2" placeholder="auto" inputmode="decimal"></div>
+        <div class="sm:col-span-3"><label class="block text-xs font-semibold text-gray-600 mb-1">Color / Descripción</label>
+          <input id="gColor" list="colorList" class="w-full border rounded-lg px-3 py-2" placeholder="Ej: Giro, Ajiseco"></div>
+        <div class="sm:col-span-3"><button class="btn btn-primary w-full py-2 justify-center">Agregar</button></div>
+        <div class="sm:col-span-12 text-xs text-gray-400 -mt-1">El peso en kg se calcula automáticamente desde libras.onzas (3.07 = 3 lb 7 oz); puedes editarlo.</div>
+        <datalist id="colorList">${COLORS.map(c=>`<option value="${esc(c)}">`).join('')}</datalist>
+      </form>`:''}
+      <div class="card overflow-hidden">
+        <div class="flex items-center justify-between px-4 py-3 border-b bg-stone-50">
+          <span class="font-semibold text-sm text-gray-600">Gallos registrados</span>
+          <span id="galloCount" class="text-sm text-gray-500"></span>
+        </div>
+        <div class="overflow-x-auto"><div id="gallosList"></div></div>
+      </div>`;
+    if(editable){
+      $('#galloForm').addEventListener('submit', onAddGallo);
+      const gp=$('#gPeso'), gk=$('#gPesoKg');
+      gk.dataset.auto='1';
+      gk.addEventListener('input',()=>{ gk.dataset.auto=''; });
+      gp.addEventListener('input',()=>{ if(gk.value===''||gk.dataset.auto==='1'){ const kg=lbozToKg(gp.value); gk.value = kg!=null?String(kg.toFixed(3)):''; gk.dataset.auto='1'; } });
+    }
+    renderGallosList();
+  }
+  function galloPairedIds(){
+    const set=new Set();
+    S.peleas.forEach(p=>{ if(p.aId)set.add(p.aId); if(p.bId)set.add(p.bId); });
+    return set;
+  }
+  function renderGallosList(){
+    const el=$('#gallosList'); if(!el) return;
+    const editable = canEditActive();
+    $('#galloCount') && ($('#galloCount').textContent = `${S.gallos.length} gallo(s)`);
+    if(!S.gallos.length){ el.innerHTML=`<p class="p-6 text-center text-gray-400 text-sm">Aún no hay gallos registrados.</p>`; return; }
+    const paired = galloPairedIds();
+    el.innerHTML = `<table class="w-full text-sm zebra">
+      <thead><tr class="text-left text-gray-500 border-b"><th class="px-4 py-2">#</th><th class="px-4 py-2">Galpón</th><th class="px-4 py-2">Propietario</th><th class="px-4 py-2">Código</th><th class="px-4 py-2">Peso</th><th class="px-4 py-2">Color / Descripción</th><th class="px-4 py-2">Estado</th>${editable?'<th class="px-4 py-2 text-right">Acciones</th>':''}</tr></thead>
+      <tbody>
+      ${S.gallos.map((g,i)=>`<tr>
+        <td class="px-4 py-2 text-gray-400">${i+1}</td>
+        <td class="px-4 py-2 font-semibold">${esc(g.galpon)}</td>
+        <td class="px-4 py-2">${esc(g.propietario||'—')}</td>
+        <td class="px-4 py-2">${esc(g.placa||'—')}</td>
+        <td class="px-4 py-2">${esc(pesoTxt(g))}</td>
+        <td class="px-4 py-2">${esc(g.color||'—')}</td>
+        <td class="px-4 py-2">${paired.has(g.id)?'<span class="badge" style="background:#dcfce7;color:#166534">Pactado</span>':'<span class="badge" style="background:#fef9c3;color:#854d0e">Disponible</span>'}</td>
+        ${editable?`<td class="px-4 py-2 text-right whitespace-nowrap">
+          <button data-edit="${esc(g.id)}" class="text-blue-700 hover:underline mr-3">Editar</button>
+          <button data-del="${esc(g.id)}" class="text-red-700 hover:underline">Eliminar</button></td>`:''}
+      </tr>`).join('')}
+      </tbody></table>`;
+    if(editable){
+      el.querySelectorAll('[data-del]').forEach(b=>b.addEventListener('click',()=>delGallo(b.dataset.del)));
+      el.querySelectorAll('[data-edit]').forEach(b=>b.addEventListener('click',()=>editGallo(b.dataset.edit)));
+    }
+  }
+  function readKg(v){ v=String(v==null?'':v).trim(); if(v==='')return ''; const n=Number(v); return isFinite(n)?n:''; }
+  async function onAddGallo(e){
+    e.preventDefault();
+    const eid=S.activeEventId; if(!eid) return;
+    const galpon=$('#gGalpon').value.trim();
+    const propietario=$('#gProp').value.trim();
+    const placa=$('#gPlaca').value.trim();
+    const peso=$('#gPeso').value.trim();
+    const pesoKg=readKg($('#gPesoKg').value);
+    const color=$('#gColor').value.trim();
+    if(!galpon||!peso) return;
+    const id=nid();
+    try{
+      await gallo(eid,id).set({galpon,propietario,placa,peso,pesoKg,color,createdAt:Date.now(),by:S.session.username});
+      $('#galloForm').reset(); const gk=$('#gPesoKg'); if(gk) gk.dataset.auto='1'; $('#gGalpon').focus();
+    }catch(ex){ alert('No se pudo guardar el gallo. ¿Tienes permiso de edición sobre este evento?\n'+(ex.message||'')); }
+  }
+  async function delGallo(id){
+    const g=S.gallos.find(x=>x.id===id); if(!g) return;
+    if(galloPairedIds().has(id)){ alert('Este gallo ya está en una pelea pactada. Elimina primero la pelea.'); return; }
+    if(!confirm(`¿Eliminar el gallo de "${g.galpon}"?`)) return;
+    try{ await gallo(S.activeEventId,id).delete(); }catch(ex){ alert('No se pudo eliminar.'); }
+  }
+  function editGallo(id){
+    const g=S.gallos.find(x=>x.id===id); if(!g) return;
+    openModal(`Editar gallo`, `
+      <div class="space-y-3">
+        <div><label class="block text-xs font-semibold text-gray-600 mb-1">Galpón</label><input id="eGalpon" class="w-full border rounded-lg px-3 py-2" value="${esc(g.galpon)}"></div>
+        <div><label class="block text-xs font-semibold text-gray-600 mb-1">Propietario</label><input id="eProp" class="w-full border rounded-lg px-3 py-2" value="${esc(g.propietario||'')}"></div>
+        <div class="grid grid-cols-3 gap-3">
+          <div><label class="block text-xs font-semibold text-gray-600 mb-1">Código</label><input id="ePlaca" class="w-full border rounded-lg px-3 py-2" value="${esc(g.placa||'')}"></div>
+          <div><label class="block text-xs font-semibold text-gray-600 mb-1">Peso (lb.oz)</label><input id="ePeso" class="w-full border rounded-lg px-3 py-2" value="${esc(g.peso)}"></div>
+          <div><label class="block text-xs font-semibold text-gray-600 mb-1">Peso (kg)</label><input id="ePesoKg" class="w-full border rounded-lg px-3 py-2" value="${esc(g.pesoKg!=null?g.pesoKg:'')}"></div>
+        </div>
+        <div><label class="block text-xs font-semibold text-gray-600 mb-1">Color / Descripción</label><input id="eColor" list="colorList" class="w-full border rounded-lg px-3 py-2" value="${esc(g.color||'')}"></div>
+      </div>`, async()=>{
+        try{ await gallo(S.activeEventId,id).update({galpon:$('#eGalpon').value.trim(),propietario:$('#eProp').value.trim(),placa:$('#ePlaca').value.trim(),peso:$('#ePeso').value.trim(),pesoKg:readKg($('#ePesoKg').value),color:$('#eColor').value.trim()}); closeModal(); }
+        catch(ex){ alert('No se pudo actualizar.'); }
+      });
+  }
+
+  // ---------- PELEAS PACTADAS ----------
+  function viewPactadas(m){
+    const e=activeEvent(); if(!e) return needEvent(m);
+    const editable = canEditActive();
+    m.innerHTML = `
+      ${sectionTitle('Peleas pactadas', e.name)}
+      ${editable?`
+      <div class="card p-4 mb-3">
+        <div class="flex items-center justify-between mb-3">
+          <span class="font-semibold text-sm text-gray-600">Pactar nueva pelea</span>
+          <button id="autoPair" class="btn btn-ghost text-sm px-3 py-1.5">⚙️ Emparejar por peso</button>
+        </div>
+        <form id="pactForm" class="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+          <div class="md:col-span-4"><label class="block text-xs font-semibold text-gray-600 mb-1">Gallo A</label><select id="pA" class="w-full border rounded-lg px-3 py-2"></select></div>
+          <div class="md:col-span-2"><label class="block text-xs font-semibold text-gray-600 mb-1">Apuesta A (S/)</label><input id="pApA" type="number" min="0" step="any" class="w-full border rounded-lg px-3 py-2" placeholder="0"></div>
+          <div class="md:col-span-4"><label class="block text-xs font-semibold text-gray-600 mb-1">Gallo B</label><select id="pB" class="w-full border rounded-lg px-3 py-2"></select></div>
+          <div class="md:col-span-2"><label class="block text-xs font-semibold text-gray-600 mb-1">Apuesta B (S/)</label><input id="pApB" type="number" min="0" step="any" class="w-full border rounded-lg px-3 py-2" placeholder="0"></div>
+          <div class="md:col-span-12 flex items-center justify-between pt-1">
+            <div class="text-sm text-gray-600">Total apuesta: <b id="pTotal" style="color:var(--brand)">S/ 0</b></div>
+            <button class="btn btn-primary px-5 py-2">Pactar pelea</button>
+          </div>
+        </form>
+      </div>`:''}
+      <div class="card overflow-hidden">
+        <div class="flex items-center justify-between px-4 py-3 border-b bg-stone-50">
+          <span class="font-semibold text-sm text-gray-600">Peleas pactadas</span>
+          <div class="flex items-center gap-3">
+            <span id="pactCount" class="text-sm text-gray-500"></span>
+            <button id="pdfPactadas" class="btn btn-ghost text-sm px-3 py-1.5">📄 Exportar PDF</button>
+          </div>
+        </div>
+        <div class="overflow-x-auto"><div id="pactList"></div></div>
+      </div>`;
+    if(editable){
+      $('#pactForm').addEventListener('submit', onPactar);
+      $('#pApA').addEventListener('input', updatePactTotal);
+      $('#pApB').addEventListener('input', updatePactTotal);
+      $('#autoPair').addEventListener('click', autoPairByWeight);
+      renderPactadasForm();
+    }
+    $('#pdfPactadas').addEventListener('click', exportPactadasPDF);
+    renderPactadasList();
+  }
+  function galloLabel(g){ return `${g.galpon}${g.propietario?' ('+g.propietario+')':''}${g.placa?' · '+g.placa:''} · ${pesoCompact(g)}${g.color?' · '+g.color:''}`; }
+  function renderPactadasForm(){
+    const selA=$('#pA'), selB=$('#pB'); if(!selA||!selB) return;
+    const paired=galloPairedIds();
+    const avail=S.gallos.filter(g=>!paired.has(g.id));
+    const opts=`<option value="">— elegir —</option>`+avail.map(g=>`<option value="${esc(g.id)}">${esc(galloLabel(g))}</option>`).join('');
+    const a=selA.value,b=selB.value;
+    selA.innerHTML=opts; selB.innerHTML=opts;
+    if(a)selA.value=a; if(b)selB.value=b;
+  }
+  function updatePactTotal(){
+    const t=(parseFloat($('#pApA').value)||0)+(parseFloat($('#pApB').value)||0);
+    const el=$('#pTotal'); if(el) el.textContent='S/ '+fmtMoney(t);
+  }
+  const snapG = g=>({galpon:g.galpon,propietario:g.propietario||'',placa:g.placa||'',peso:g.peso,pesoKg:(g.pesoKg!=null?g.pesoKg:''),color:g.color||''});
+  async function onPactar(e){
+    e.preventDefault();
+    const eid=S.activeEventId;
+    const aId=$('#pA').value, bId=$('#pB').value;
+    if(!aId||!bId){ alert('Elige ambos gallos.'); return; }
+    if(aId===bId){ alert('No puede ser el mismo gallo.'); return; }
+    const ga=S.gallos.find(g=>g.id===aId), gb=S.gallos.find(g=>g.id===bId);
+    const apA=parseFloat($('#pApA').value)||0, apB=parseFloat($('#pApB').value)||0;
+    const orden=(S.peleas.reduce((mx,p)=>Math.max(mx,p.orden||0),0))+1;
+    const id=nid();
+    try{
+      await pelea(eid,id).set({orden,aId,bId,a:snapG(ga),b:snapG(gb),apuestaA:apA,apuestaB:apB,total:apA+apB,
+        resultado:{ganador:null,tiempo:null}, createdAt:Date.now(), by:S.session.username});
+      $('#pactForm').reset(); updatePactTotal(); renderPactadasForm();
+    }catch(ex){ alert('No se pudo pactar la pelea.\n'+(ex.message||'')); }
+  }
+  async function autoPairByWeight(){
+    const paired=galloPairedIds();
+    let avail=S.gallos.filter(g=>!paired.has(g.id)).slice().sort((a,b)=>(parseFloat(a.peso)||0)-(parseFloat(b.peso)||0));
+    if(avail.length<2){ alert('No hay suficientes gallos disponibles para emparejar.'); return; }
+    const tol=parseFloat(prompt('Tolerancia máxima de peso (lb.oz) para emparejar (ej. 0.02). Deja vacío para emparejar los más cercanos sin límite.','0.02')||'');
+    const pairs=[]; const used=new Set();
+    for(let i=0;i<avail.length;i++){
+      if(used.has(avail[i].id))continue;
+      for(let j=i+1;j<avail.length;j++){
+        if(used.has(avail[j].id))continue;
+        const diff=Math.abs((parseFloat(avail[i].peso)||0)-(parseFloat(avail[j].peso)||0));
+        if(isNaN(tol)||diff<=tol){ pairs.push([avail[i],avail[j]]); used.add(avail[i].id); used.add(avail[j].id); break; }
+      }
+    }
+    if(!pairs.length){ alert('No se encontraron parejas dentro de la tolerancia indicada.'); return; }
+    if(!confirm(`Se crearán ${pairs.length} pelea(s) pactada(s) emparejando por peso. ¿Continuar?`)) return;
+    let orden=(S.peleas.reduce((mx,p)=>Math.max(mx,p.orden||0),0));
+    for(const [ga,gb] of pairs){
+      orden++; const id=nid();
+      try{ await pelea(S.activeEventId,id).set({orden,aId:ga.id,bId:gb.id,a:snapG(ga),b:snapG(gb),apuestaA:0,apuestaB:0,total:0,resultado:{ganador:null,tiempo:null},createdAt:Date.now(),by:S.session.username}); }catch(_){}
+    }
+  }
+  function renderPactadasList(){
+    const el=$('#pactList'); if(!el) return;
+    const editable = canEditActive();
+    const total=S.peleas.reduce((s,p)=>s+(p.total||0),0);
+    $('#pactCount') && ($('#pactCount').textContent = `${S.peleas.length} pelea(s) · Total S/ ${fmtMoney(total)}`);
+    if(!S.peleas.length){ el.innerHTML=`<p class="p-6 text-center text-gray-400 text-sm">Aún no hay peleas pactadas.</p>`; return; }
+    el.innerHTML=`<table class="w-full text-sm zebra">
+      <thead><tr class="text-left text-gray-500 border-b">
+        <th class="px-3 py-2">N°</th><th class="px-3 py-2">Galpón A</th><th class="px-3 py-2">Peso A</th>
+        <th class="px-3 py-2">Galpón B</th><th class="px-3 py-2">Peso B</th>
+        <th class="px-3 py-2 text-right">Apuesta A</th><th class="px-3 py-2 text-right">Apuesta B</th><th class="px-3 py-2 text-right">Total</th>
+        ${editable?'<th class="px-3 py-2 text-right">Acciones</th>':''}</tr></thead>
+      <tbody>${S.peleas.map(p=>`<tr>
+        <td class="px-3 py-2 font-bold" style="color:var(--brand)">${p.orden}</td>
+        <td class="px-3 py-2"><span class="font-semibold">${esc(p.a.galpon)}</span>${p.a.color?`<span class="text-gray-400"> · ${esc(p.a.color)}</span>`:''}</td>
+        <td class="px-3 py-2">${esc(pesoTxt(p.a))}</td>
+        <td class="px-3 py-2"><span class="font-semibold">${esc(p.b.galpon)}</span>${p.b.color?`<span class="text-gray-400"> · ${esc(p.b.color)}</span>`:''}</td>
+        <td class="px-3 py-2">${esc(pesoTxt(p.b))}</td>
+        <td class="px-3 py-2 text-right">${fmtMoney(p.apuestaA)}</td>
+        <td class="px-3 py-2 text-right">${fmtMoney(p.apuestaB)}</td>
+        <td class="px-3 py-2 text-right font-semibold">S/ ${fmtMoney(p.total)}</td>
+        ${editable?`<td class="px-3 py-2 text-right whitespace-nowrap"><button data-del="${esc(p.id)}" class="text-red-700 hover:underline">Eliminar</button></td>`:''}
+      </tr>`).join('')}</tbody></table>`;
+    if(editable) el.querySelectorAll('[data-del]').forEach(b=>b.addEventListener('click',()=>delPelea(b.dataset.del)));
+  }
+  async function delPelea(id){
+    const p=S.peleas.find(x=>x.id===id); if(!p) return;
+    if(!confirm(`¿Eliminar la pelea N° ${p.orden} (${p.a.galpon} vs ${p.b.galpon})?`)) return;
+    try{ await pelea(S.activeEventId,id).delete(); }catch(ex){ alert('No se pudo eliminar.'); }
+  }
+
+  // ---------- RESULTADOS ----------
+  function viewResultados(m){
+    const e=activeEvent(); if(!e) return needEvent(m);
+    m.innerHTML=`${sectionTitle('Resultados de peleas', e.name)}
+      <div class="card overflow-hidden">
+        <div class="px-4 py-3 border-b bg-stone-50 flex items-center justify-between">
+          <span class="font-semibold text-sm text-gray-600">Registra ganador y tiempo</span>
+          <span id="resProg" class="text-sm text-gray-500"></span>
+        </div>
+        <div class="overflow-x-auto"><div id="resList"></div></div>
+      </div>`;
+    renderResultadosList();
+  }
+  function renderResultadosList(){
+    const el=$('#resList'); if(!el) return;
+    const editable = canEditActive();
+    const done=S.peleas.filter(p=>p.resultado&&p.resultado.ganador).length;
+    $('#resProg') && ($('#resProg').textContent=`${done}/${S.peleas.length} resueltas`);
+    if(!S.peleas.length){ el.innerHTML=`<p class="p-6 text-center text-gray-400 text-sm">No hay peleas pactadas.</p>`; return; }
+    el.innerHTML=`<table class="w-full text-sm zebra">
+      <thead><tr class="text-left text-gray-500 border-b"><th class="px-3 py-2">N°</th><th class="px-3 py-2">Gallo A</th><th class="px-3 py-2">Gallo B</th><th class="px-3 py-2">Ganador</th><th class="px-3 py-2">Tiempo</th>${editable?'<th class="px-3 py-2"></th>':''}</tr></thead>
+      <tbody>${S.peleas.map(p=>{
+        const g=p.resultado&&p.resultado.ganador;
+        const gTxt = g==='A'?p.a.galpon : g==='B'?p.b.galpon : g==='T'?'Tablas' : '';
+        return `<tr>
+          <td class="px-3 py-2 font-bold" style="color:var(--brand)">${p.orden}</td>
+          <td class="px-3 py-2 ${g==='A'?'font-bold text-green-700':''}">${esc(p.a.galpon)} <span class="text-gray-400">(${esc(pesoCompact(p.a))})</span></td>
+          <td class="px-3 py-2 ${g==='B'?'font-bold text-green-700':''}">${esc(p.b.galpon)} <span class="text-gray-400">(${esc(pesoCompact(p.b))})</span></td>
+          <td class="px-3 py-2">${g?`<span class="badge" style="background:#dcfce7;color:#166534">${esc(gTxt)}</span>`:'<span class="text-gray-400">Pendiente</span>'}</td>
+          <td class="px-3 py-2">${p.resultado&&p.resultado.tiempo!=null?secsToMMSS(p.resultado.tiempo):'—'}</td>
+          ${editable?`<td class="px-3 py-2 text-right"><button data-res="${esc(p.id)}" class="text-blue-700 hover:underline">Registrar</button></td>`:''}
+        </tr>`;}).join('')}</tbody></table>`;
+    if(editable) el.querySelectorAll('[data-res]').forEach(b=>b.addEventListener('click',()=>openResultado(b.dataset.res)));
+  }
+  function openResultado(id){
+    const p=S.peleas.find(x=>x.id===id); if(!p) return;
+    const cur=p.resultado||{};
+    openModal(`Resultado — Pelea N° ${p.orden}`,`
+      <div class="space-y-4">
+        <div>
+          <label class="block text-xs font-semibold text-gray-600 mb-1">Ganador</label>
+          <div class="grid grid-cols-3 gap-2" id="winBtns">
+            <button type="button" data-w="A" class="btn btn-ghost py-2 justify-center ${cur.ganador==='A'?'!bg-green-600 !text-white':''}">${esc(p.a.galpon)}</button>
+            <button type="button" data-w="B" class="btn btn-ghost py-2 justify-center ${cur.ganador==='B'?'!bg-green-600 !text-white':''}">${esc(p.b.galpon)}</button>
+            <button type="button" data-w="T" class="btn btn-ghost py-2 justify-center ${cur.ganador==='T'?'!bg-gray-600 !text-white':''}">Tablas</button>
+          </div>
+        </div>
+        <div>
+          <label class="block text-xs font-semibold text-gray-600 mb-1">Tiempo de la pelea (mm:ss)</label>
+          <input id="rTiempo" class="w-full border rounded-lg px-3 py-2" placeholder="00:19" value="${cur.tiempo!=null?secsToMMSS(cur.tiempo):''}">
+        </div>
+      </div>`, async()=>{
+        const w=$('#winBtns').dataset.sel || cur.ganador || null;
+        if(!w){ alert('Elige el ganador.'); return 'keep'; }
+        const t=mmssToSecs($('#rTiempo').value.trim()||'0');
+        if(isNaN(t)){ alert('Tiempo inválido. Usa mm:ss, ej 01:25'); return 'keep'; }
+        try{ await pelea(S.activeEventId,id).update({resultado:{ganador:w,tiempo:t,registradoAt:Date.now(),by:S.session.username}}); closeModal(); }
+        catch(ex){ alert('No se pudo guardar el resultado.'); }
+      });
+    const wb=$('#winBtns');
+    wb.dataset.sel=cur.ganador||'';
+    wb.querySelectorAll('[data-w]').forEach(b=>b.addEventListener('click',()=>{
+      wb.dataset.sel=b.dataset.w;
+      wb.querySelectorAll('[data-w]').forEach(x=>x.classList.remove('!bg-green-600','!bg-gray-600','!text-white'));
+      b.classList.add(b.dataset.w==='T'?'!bg-gray-600':'!bg-green-600','!text-white');
+    }));
+  }
+
+  // ---------- RESUMEN / DASHBOARD ----------
+  function computeStandings(){
+    const e=activeEvent();
+    const pw=(e&&e.ptsWin)||3, pt=(e&&e.ptsTie)||1;
+    const map={};
+    const ensure=n=>{ if(!map[n])map[n]={galpon:n,pg:0,pe:0,pp:0,pts:0,times:[]}; return map[n]; };
+    S.peleas.forEach(p=>{
+      const g=p.resultado&&p.resultado.ganador; if(!g) return;
+      const A=ensure(p.a.galpon), B=ensure(p.b.galpon);
+      const t=p.resultado.tiempo;
+      if(g==='A'){ A.pg++; A.pts+=pw; B.pp++; if(t!=null)A.times.push(t); }
+      else if(g==='B'){ B.pg++; B.pts+=pw; A.pp++; if(t!=null)B.times.push(t); }
+      else if(g==='T'){ A.pe++; B.pe++; A.pts+=pt; B.pts+=pt; }
+    });
+    const arr=Object.values(map).map(r=>({...r, best: r.times.length?Math.min(...r.times):null, totalTime:r.times.reduce((s,x)=>s+x,0)}));
+    arr.sort((a,b)=> b.pts-a.pts || (a.totalTime-b.totalTime) || a.galpon.localeCompare(b.galpon));
+    return arr;
+  }
+  function bestTimes(){
+    const rows=[];
+    S.peleas.forEach(p=>{
+      const g=p.resultado&&p.resultado.ganador;
+      if((g==='A'||g==='B') && p.resultado.tiempo!=null){
+        const w=g==='A'?p.a:p.b;
+        rows.push({orden:p.orden,galpon:w.galpon,color:w.color,peso:w.peso,pesoKg:w.pesoKg,tiempo:p.resultado.tiempo});
+      }
+    });
+    rows.sort((a,b)=>a.tiempo-b.tiempo);
+    return rows.slice(0,10);
+  }
+  function viewResumen(m){
+    const e=activeEvent(); if(!e) return needEvent(m);
+    const st=computeStandings();
+    const bt=bestTimes();
+    const totalApost=S.peleas.reduce((s,p)=>s+(p.total||0),0);
+    const resueltas=S.peleas.filter(p=>p.resultado&&p.resultado.ganador).length;
+    const tablas=S.peleas.filter(p=>p.resultado&&p.resultado.ganador==='T').length;
+    m.innerHTML=`
+      <div class="flex items-center justify-between flex-wrap gap-2 mb-4">
+        <div><h2 class="text-xl font-bold" style="color:var(--brand)">Resumen del torneo</h2><p class="text-gray-500 text-sm">${esc(e.name)} · ${esc(e.club||'')} ${e.fecha?'· '+esc(e.fecha):''}</p></div>
+        <button id="pdfResumen" class="btn btn-primary px-4 py-2">📄 Exportar resumen PDF</button>
+      </div>
+      <div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-5">
+        ${statCard('Peleas','🥊',S.peleas.length)}
+        ${statCard('Resueltas','🏁',resueltas)}
+        ${statCard('Tablas','🤝',tablas)}
+        ${statCard('Total apostado','💰','S/ '+fmtMoney(totalApost))}
+      </div>
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
+        <div class="card overflow-hidden">
+          <div class="px-4 py-3 border-b bg-stone-50 font-semibold text-sm text-gray-600">🏆 Cuadro de posiciones</div>
+          <div class="overflow-x-auto">${st.length?`<table class="w-full text-sm zebra">
+            <thead><tr class="text-left text-gray-500 border-b"><th class="px-3 py-2">#</th><th class="px-3 py-2">Galpón</th><th class="px-2 py-2 text-center">PG</th><th class="px-2 py-2 text-center">PE</th><th class="px-2 py-2 text-center">PP</th><th class="px-2 py-2 text-center">Pts</th><th class="px-3 py-2 text-center">Mejor T.</th></tr></thead>
+            <tbody>${st.map((r,i)=>`<tr><td class="px-3 py-2 font-bold ${i<3?'':'text-gray-400'}" ${i<3?'style="color:var(--gold)"':''}>${i+1}</td><td class="px-3 py-2 font-semibold">${esc(r.galpon)}</td><td class="px-2 py-2 text-center">${r.pg}</td><td class="px-2 py-2 text-center">${r.pe}</td><td class="px-2 py-2 text-center">${r.pp}</td><td class="px-2 py-2 text-center font-bold" style="color:var(--brand)">${r.pts}</td><td class="px-3 py-2 text-center">${r.best!=null?secsToMMSS(r.best):'—'}</td></tr>`).join('')}</tbody></table>`:`<p class="p-6 text-center text-gray-400 text-sm">Aún no hay resultados.</p>`}</div>
+        </div>
+        <div class="card overflow-hidden">
+          <div class="px-4 py-3 border-b bg-stone-50 font-semibold text-sm text-gray-600">⏱️ Diez mejores tiempos</div>
+          <div class="overflow-x-auto">${bt.length?`<table class="w-full text-sm zebra">
+            <thead><tr class="text-left text-gray-500 border-b"><th class="px-3 py-2">N°</th><th class="px-3 py-2">Galpón</th><th class="px-3 py-2">Color</th><th class="px-3 py-2">Peso</th><th class="px-3 py-2 text-center">Tiempo</th></tr></thead>
+            <tbody>${bt.map(r=>`<tr><td class="px-3 py-2 text-gray-400">${r.orden}</td><td class="px-3 py-2 font-semibold">${esc(r.galpon)}</td><td class="px-3 py-2">${esc(r.color||'—')}</td><td class="px-3 py-2">${esc(pesoCompact(r))}</td><td class="px-3 py-2 text-center font-bold" style="color:var(--brand)">${secsToMMSS(r.tiempo)}</td></tr>`).join('')}</tbody></table>`:`<p class="p-6 text-center text-gray-400 text-sm">Aún no hay tiempos registrados.</p>`}</div>
+        </div>
+      </div>`;
+    $('#pdfResumen').addEventListener('click', exportResumenPDF);
+  }
+  function statCard(label,icon,val){
+    return `<div class="card p-4"><div class="text-xs text-gray-500 font-semibold flex items-center gap-1">${icon} ${esc(label)}</div><div class="text-2xl font-extrabold mt-1" style="color:var(--brand)">${esc(val)}</div></div>`;
+  }
+
+  // ---------- EVENTOS ----------
+  function viewEventos(m){
+    m.innerHTML=`${sectionTitle('Eventos / Derbys', can.admin?'Crea eventos y asigna editores.':'')}
+      ${can.admin?`<form id="evForm" class="card p-4 mb-5 grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+        <div class="sm:col-span-5"><label class="block text-xs font-semibold text-gray-600 mb-1">Nombre del evento</label><input id="evName" class="w-full border rounded-lg px-3 py-2" placeholder="Gran Derby Internacional" required></div>
+        <div class="sm:col-span-4"><label class="block text-xs font-semibold text-gray-600 mb-1">Club / Coliseo</label><input id="evClub" class="w-full border rounded-lg px-3 py-2" placeholder="El Rosedal"></div>
+        <div class="sm:col-span-2"><label class="block text-xs font-semibold text-gray-600 mb-1">Fecha</label><input id="evFecha" type="date" class="w-full border rounded-lg px-3 py-2"></div>
+        <div class="sm:col-span-1"><button class="btn btn-primary w-full py-2 justify-center">Crear</button></div>
+      </form>`:''}
+      <div class="card overflow-hidden"><div class="px-4 py-3 border-b bg-stone-50 font-semibold text-sm text-gray-600">Eventos ${can.admin?'registrados':(S.session.role==='editor'?'asignados':'disponibles')}</div><div id="evList"></div></div>`;
+    if(can.admin) $('#evForm').addEventListener('submit', onAddEvent);
+    renderEventosList();
+  }
+  function editorNames(ids){
+    if(!Array.isArray(ids)||!ids.length) return '—';
+    return ids.map(id=>{ const a=S.accounts.find(x=>x.id===id); return a?a.username:id; }).join(', ');
+  }
+  function renderEventosList(){
+    const el=$('#evList'); if(!el) return;
+    const evs=visibleEvents();
+    if(!evs.length){ el.innerHTML=`<p class="p-6 text-center text-gray-400 text-sm">${can.admin?'Aún no hay eventos.':(S.session.role==='editor'?'No tienes eventos asignados.':'No hay eventos disponibles.')}</p>`; return; }
+    el.innerHTML=`<table class="w-full text-sm zebra"><thead><tr class="text-left text-gray-500 border-b"><th class="px-4 py-2">Evento</th><th class="px-4 py-2">Club</th><th class="px-4 py-2">Fecha</th>${can.admin?'<th class="px-4 py-2">Editores</th>':''}<th class="px-4 py-2 text-right">Acciones</th></tr></thead>
+      <tbody>${evs.map(e=>`<tr>
+        <td class="px-4 py-2 font-semibold">${esc(e.name)} ${e.id===S.activeEventId?'<span class="badge" style="background:#dcfce7;color:#166534">Activo</span>':''}</td>
+        <td class="px-4 py-2">${esc(e.club||'—')}</td>
+        <td class="px-4 py-2">${esc(e.fecha||'—')}</td>
+        ${can.admin?`<td class="px-4 py-2 text-gray-600">${esc(editorNames(e.editors))}</td>`:''}
+        <td class="px-4 py-2 text-right whitespace-nowrap">
+          <button data-sel="${esc(e.id)}" class="text-blue-700 hover:underline mr-3">Seleccionar</button>
+          ${can.admin?`<button data-assign="${esc(e.id)}" class="text-amber-700 hover:underline mr-3">Editores</button><button data-del="${esc(e.id)}" class="text-red-700 hover:underline">Eliminar</button>`:''}
+        </td></tr>`).join('')}</tbody></table>`;
+    el.querySelectorAll('[data-sel]').forEach(b=>b.addEventListener('click',()=>{selectEvent(b.dataset.sel,true);renderShell();renderView();}));
+    if(can.admin){
+      el.querySelectorAll('[data-del]').forEach(b=>b.addEventListener('click',()=>delEvent(b.dataset.del)));
+      el.querySelectorAll('[data-assign]').forEach(b=>b.addEventListener('click',()=>assignEditors(b.dataset.assign)));
+    }
+  }
+  async function onAddEvent(e){
+    e.preventDefault();
+    const name=$('#evName').value.trim(); if(!name) return;
+    const id=nid();
+    try{
+      await ev(id).set({name,club:$('#evClub').value.trim(),fecha:$('#evFecha').value,editors:[],ptsWin:3,ptsTie:1,createdAt:Date.now(),by:S.session.username});
+      $('#evForm').reset(); selectEvent(id,false);
+    }catch(ex){ alert('No se pudo crear el evento.\n'+(ex.message||'')); }
+  }
+  async function delEvent(id){
+    const e=S.events.find(x=>x.id===id); if(!e) return;
+    if(!confirm(`¿Eliminar el evento "${e.name}"?\n\nNota: los gallos y peleas de este evento dejarán de mostrarse.`)) return;
+    try{ await ev(id).delete(); }catch(ex){ alert('No se pudo eliminar.'); }
+  }
+  function assignEditors(id){
+    const e=S.events.find(x=>x.id===id); if(!e) return;
+    const editors=S.accounts.filter(a=>a.role==='editor');
+    const cur=new Set(e.editors||[]);
+    const body = editors.length
+      ? `<p class="text-xs text-gray-500 mb-2">Marca los editores que podrán editar este evento.</p><div class="max-h-60 overflow-auto border rounded-lg p-2">${editors.map(a=>`<label class="flex items-center gap-2 py-1.5 px-1 cursor-pointer hover:bg-stone-50 rounded"><input type="checkbox" class="edChk w-4 h-4" value="${esc(a.id)}" ${cur.has(a.id)?'checked':''} ${a.blocked?'disabled':''}><span>${esc(a.username)} ${a.blocked?'<span class="text-xs text-red-500">(bloqueado)</span>':''}</span></label>`).join('')}</div>`
+      : `<p class="text-sm text-gray-500">No hay usuarios con rol <b>Editor</b>. Créalos primero en la pestaña <b>Usuarios</b>.</p>`;
+    openModal(`Asignar editores — ${e.name}`, body, async()=>{
+      const ids=[...document.querySelectorAll('.edChk:checked')].map(c=>c.value);
+      try{ await ev(id).update({editors:ids}); closeModal(); }catch(ex){ alert('No se pudo guardar la asignación.'); }
+    });
+  }
+
+  // ---------- USUARIOS (admin) ----------
+  function viewUsuarios(m){
+    m.innerHTML=`${sectionTitle('Usuarios y roles','Solo el administrador puede gestionar cuentas. Bloquea usuarios para quitarles el acceso sin eliminarlos.')}
+      <form id="userForm" class="card p-4 mb-5 grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+        <div class="sm:col-span-3"><label class="block text-xs font-semibold text-gray-600 mb-1">Usuario</label><input id="uName" class="w-full border rounded-lg px-3 py-2" placeholder="usuario" required></div>
+        <div class="sm:col-span-3"><label class="block text-xs font-semibold text-gray-600 mb-1">Contraseña</label><input id="uPass" class="w-full border rounded-lg px-3 py-2" placeholder="contraseña" required></div>
+        <div class="sm:col-span-3"><label class="block text-xs font-semibold text-gray-600 mb-1">Rol</label><select id="uRole" class="w-full border rounded-lg px-3 py-2"><option value="editor">Editor</option><option value="lector">Lector</option><option value="admin">Administrador</option></select></div>
+        <div class="sm:col-span-3"><button class="btn btn-primary w-full py-2 justify-center">Crear usuario</button></div>
+      </form>
+      <div class="card overflow-hidden"><div class="px-4 py-3 border-b bg-stone-50 font-semibold text-sm text-gray-600">Cuentas</div><div id="usuariosList"></div></div>`;
+    $('#userForm').addEventListener('submit', onAddUser);
+    renderUsuariosList();
+  }
+  function renderUsuariosList(){
+    const el=$('#usuariosList'); if(!el) return;
+    if(!S.accounts.length){ el.innerHTML=`<p class="p-6 text-center text-gray-400 text-sm">Cargando…</p>`; return; }
+    const sorted=S.accounts.slice().sort((a,b)=>(a.username||'').localeCompare(b.username||''));
+    el.innerHTML=`<table class="w-full text-sm zebra"><thead><tr class="text-left text-gray-500 border-b"><th class="px-4 py-2">Usuario</th><th class="px-4 py-2">Rol</th><th class="px-4 py-2">Estado</th><th class="px-4 py-2 text-right">Acciones</th></tr></thead>
+      <tbody>${sorted.map(u=>`<tr>
+        <td class="px-4 py-2 font-semibold">${esc(u.username)} ${u.id===S.session.id?'<span class="text-xs text-gray-400">(tú)</span>':''}</td>
+        <td class="px-4 py-2"><span class="badge" style="background:#f3f4f6;color:${ROLE_COLOR[u.role]||'#374151'}">${esc(ROLE_LABEL[u.role]||u.role)}</span></td>
+        <td class="px-4 py-2">${u.blocked?'<span class="badge" style="background:#fee2e2;color:#991b1b">Bloqueado</span>':'<span class="badge" style="background:#dcfce7;color:#166534">Activo</span>'}</td>
+        <td class="px-4 py-2 text-right whitespace-nowrap">
+          <button data-block="${esc(u.id)}" class="${u.blocked?'text-green-700':'text-orange-700'} hover:underline mr-3">${u.blocked?'Desbloquear':'Bloquear'}</button>
+          <button data-pass="${esc(u.id)}" class="text-blue-700 hover:underline mr-3">Clave</button>
+          <button data-role="${esc(u.id)}" class="text-amber-700 hover:underline mr-3">Rol</button>
+          ${u.id===S.session.id?'':`<button data-del="${esc(u.id)}" class="text-red-700 hover:underline">Eliminar</button>`}
+        </td></tr>`).join('')}</tbody></table>`;
+    el.querySelectorAll('[data-del]').forEach(b=>b.addEventListener('click',()=>delUser(b.dataset.del)));
+    el.querySelectorAll('[data-pass]').forEach(b=>b.addEventListener('click',()=>changePass(b.dataset.pass)));
+    el.querySelectorAll('[data-role]').forEach(b=>b.addEventListener('click',()=>changeRole(b.dataset.role)));
+    el.querySelectorAll('[data-block]').forEach(b=>b.addEventListener('click',()=>toggleBlock(b.dataset.block)));
+  }
+  async function onAddUser(e){
+    e.preventDefault();
+    const name=$('#uName').value.trim();
+    const id=name.toLowerCase();
+    const pass=$('#uPass').value;
+    const role=$('#uRole').value;
+    if(!/^[a-z0-9._-]{3,}$/.test(id)){ alert('El usuario debe tener al menos 3 caracteres (letras, números, . _ -).'); return; }
+    try{
+      const exg=await acc(id).get();
+      if(exg.exists){ alert('Ya existe un usuario con ese nombre.'); return; }
+      await acc(id).set({username:name,role,pass:await sha256(pass),blocked:false,createdAt:Date.now(),by:S.session.username});
+      $('#userForm').reset();
+    }catch(ex){ alert('No se pudo crear el usuario.\n'+(ex.message||'')); }
+  }
+  async function delUser(id){
+    const u=S.accounts.find(x=>x.id===id); if(!u) return;
+    if(S.accounts.filter(a=>a.role==='admin').length<=1 && u.role==='admin'){ alert('Debe existir al menos un administrador.'); return; }
+    if(!confirm(`¿Eliminar al usuario "${u.username}"?`)) return;
+    try{ await acc(id).delete(); }catch(ex){ alert('No se pudo eliminar.'); }
+  }
+  async function toggleBlock(id){
+    const u=S.accounts.find(x=>x.id===id); if(!u) return;
+    if(id===S.session.id){ alert('No puedes bloquear tu propia cuenta.'); return; }
+    const nb=!u.blocked;
+    if(nb && u.role==='admin' && S.accounts.filter(a=>a.role==='admin'&&!a.blocked).length<=1){ alert('Debe quedar al menos un administrador activo.'); return; }
+    if(!confirm(`¿${nb?'Bloquear':'Desbloquear'} el acceso de "${u.username}"?`)) return;
+    try{ await acc(id).update({blocked:nb}); }catch(ex){ alert('No se pudo actualizar.'); }
+  }
+  function changePass(id){
+    const u=S.accounts.find(x=>x.id===id); if(!u) return;
+    openModal(`Cambiar contraseña — ${u.username}`,`<div><label class="block text-xs font-semibold text-gray-600 mb-1">Nueva contraseña</label><input id="npass" type="text" class="w-full border rounded-lg px-3 py-2" placeholder="nueva contraseña"></div>`,async()=>{
+      const v=$('#npass').value; if(!v){ alert('Escribe una contraseña.'); return 'keep'; }
+      try{ await acc(id).update({pass:await sha256(v)}); closeModal(); }catch(ex){ alert('No se pudo actualizar.'); }
+    });
+  }
+  function changeRole(id){
+    const u=S.accounts.find(x=>x.id===id); if(!u) return;
+    openModal(`Cambiar rol — ${u.username}`,`<div><label class="block text-xs font-semibold text-gray-600 mb-1">Rol</label><select id="nrole" class="w-full border rounded-lg px-3 py-2"><option value="editor" ${u.role==='editor'?'selected':''}>Editor</option><option value="lector" ${u.role==='lector'?'selected':''}>Lector</option><option value="admin" ${u.role==='admin'?'selected':''}>Administrador</option></select></div>`,async()=>{
+      const v=$('#nrole').value;
+      if(u.role==='admin'&&v!=='admin'&&S.accounts.filter(a=>a.role==='admin').length<=1){ alert('Debe existir al menos un administrador.'); return 'keep'; }
+      try{ await acc(id).update({role:v}); closeModal(); }catch(ex){ alert('No se pudo actualizar.'); }
+    });
+  }
+
+  // ============================================================
+  //  EXPORTAR PDF
+  // ============================================================
+  async function savePdf(doc, filename){
+    const blob = doc.output('blob');
+    if(S.downloads){
+      try{ await S.downloads.save({filename, data:blob}); return; }
+      catch(ex){ /* cae al método alterno */ }
+    }
+    try{ const url=URL.createObjectURL(blob); window.open(url,'_blank'); }
+    catch(_){ alert('No se pudo generar la descarga en este entorno.'); }
+  }
+  // Carga el logo (logo.png) como dataURL para incrustarlo en los PDF. Se cachea.
+  let _logo=null; // null=sin intentar, false=no disponible, objeto={dataUrl,w,h}
+  async function getLogo(){
+    if(_logo!==null) return _logo||null;
+    try{
+      const res=await fetch('logo.png'); if(!res.ok) throw new Error('404');
+      const blob=await res.blob();
+      const dataUrl=await new Promise((resolve,reject)=>{ const fr=new FileReader(); fr.onload=()=>resolve(fr.result); fr.onerror=reject; fr.readAsDataURL(blob); });
+      const dim=await new Promise(resolve=>{ const im=new Image(); im.onload=()=>resolve({w:im.naturalWidth,h:im.naturalHeight}); im.onerror=()=>resolve({w:0,h:0}); im.src=dataUrl; });
+      _logo = (dim.w&&dim.h) ? {dataUrl, w:dim.w, h:dim.h} : false;
+    }catch(_){ _logo=false; }
+    return _logo||null;
+  }
+  function pdfHeader(doc,e,title,logo){
+    const W=doc.internal.pageSize.getWidth();
+    doc.setFillColor(155,28,28); doc.rect(0,0,W,70,'F');
+    doc.setTextColor(255,255,255); doc.setFont('helvetica','bold'); doc.setFontSize(16);
+    doc.text(title,40,30);
+    doc.setFontSize(10); doc.setFont('helvetica','normal');
+    doc.text(`${e.name||''}${e.club?'  ·  '+e.club:''}${e.fecha?'  ·  '+e.fecha:''}`,40,48);
+    doc.setTextColor(0,0,0);
+    if(logo && logo.dataUrl && logo.w && logo.h){
+      const maxH=42, maxW=150;
+      let h=maxH, w=logo.w*(h/logo.h);
+      if(w>maxW){ w=maxW; h=logo.h*(w/logo.w); }
+      const pad=5, bx=W-40-w, by=(70-h)/2;
+      doc.setFillColor(255,255,255);
+      doc.roundedRect(bx-pad, by-pad, w+pad*2, h+pad*2, 6, 6, 'F');
+      try{ doc.addImage(logo.dataUrl,'PNG',bx,by,w,h); }catch(_){ }
+    }
+  }
+  async function exportPactadasPDF(){
+    const e=activeEvent(); if(!e) return;
+    if(!S.peleas.length){ alert('No hay peleas pactadas para exportar.'); return; }
+    const logo=await getLogo();
+    const {jsPDF}=window.jspdf; const doc=new jsPDF({unit:'pt',format:'a4'});
+    pdfHeader(doc,e,'PELEAS PACTADAS',logo);
+    const body=S.peleas.map(p=>[p.orden,
+      `${p.a.galpon}${p.a.placa?'\n'+p.a.placa:''}`, p.a.color||'', pesoCompact(p.a),
+      `${p.b.galpon}${p.b.placa?'\n'+p.b.placa:''}`, p.b.color||'', pesoCompact(p.b),
+      'S/ '+fmtMoney(p.total)]);
+    doc.autoTable({
+      startY:85,
+      head:[['N°','Galpón A','Color A','Peso A','Galpón B','Color B','Peso B','Monto']],
+      body,
+      styles:{fontSize:8,cellPadding:4},
+      headStyles:{fillColor:[155,28,28],textColor:255,halign:'center'},
+      columnStyles:{0:{halign:'center',fontStyle:'bold',cellWidth:26},3:{halign:'center'},6:{halign:'center'},7:{halign:'right',fontStyle:'bold'}},
+      alternateRowStyles:{fillColor:[250,247,240]},
+      didDrawPage:()=>{ doc.setFontSize(8); doc.setTextColor(150); doc.text('DERBY7 · Sistema de Combates',40,doc.internal.pageSize.getHeight()-20); doc.text('Página '+doc.internal.getNumberOfPages(),doc.internal.pageSize.getWidth()-80,doc.internal.pageSize.getHeight()-20); }
+    });
+    const total=S.peleas.reduce((s,p)=>s+(p.total||0),0);
+    let y=doc.lastAutoTable.finalY+16;
+    doc.setFontSize(10); doc.setFont('helvetica','bold'); doc.setTextColor(0);
+    doc.text(`Total de peleas: ${S.peleas.length}        Total apostado: S/ ${fmtMoney(total)}`,40,y);
+    await savePdf(doc,`peleas-pactadas-${(e.name||'evento').replace(/\s+/g,'_')}.pdf`);
+  }
+  async function exportResumenPDF(){
+    const e=activeEvent(); if(!e) return;
+    const logo=await getLogo();
+    const {jsPDF}=window.jspdf; const doc=new jsPDF({unit:'pt',format:'a4'});
+    pdfHeader(doc,e,'RESUMEN DEL TORNEO',logo);
+    const body=S.peleas.map(p=>{
+      const g=p.resultado&&p.resultado.ganador;
+      const win=g==='A'?p.a.galpon:g==='B'?p.b.galpon:g==='T'?'Tablas':'Pendiente';
+      return [p.orden, p.a.galpon, p.b.galpon, win, p.resultado&&p.resultado.tiempo!=null?secsToMMSS(p.resultado.tiempo):'—','S/ '+fmtMoney(p.total)];
+    });
+    doc.autoTable({startY:85,head:[['N°','Galpón A','Galpón B','Ganador','Tiempo','Monto']],body,
+      styles:{fontSize:8,cellPadding:4},headStyles:{fillColor:[155,28,28],textColor:255,halign:'center'},
+      columnStyles:{0:{halign:'center',cellWidth:28,fontStyle:'bold'},3:{fontStyle:'bold'},4:{halign:'center'},5:{halign:'right'}},
+      alternateRowStyles:{fillColor:[250,247,240]}});
+    const st=computeStandings();
+    if(st.length){
+      let y=doc.lastAutoTable.finalY+20;
+      if(y>doc.internal.pageSize.getHeight()-140){ doc.addPage(); y=50; }
+      doc.setFontSize(12);doc.setFont('helvetica','bold');doc.setTextColor(155,28,28);doc.text('Cuadro de posiciones',40,y);
+      doc.autoTable({startY:y+8,head:[['#','Galpón','PG','PE','PP','Pts','Mejor T.']],
+        body:st.map((r,i)=>[i+1,r.galpon,r.pg,r.pe,r.pp,r.pts,r.best!=null?secsToMMSS(r.best):'—']),
+        styles:{fontSize:8,cellPadding:4},headStyles:{fillColor:[180,83,9],textColor:255,halign:'center'},
+        columnStyles:{0:{halign:'center',cellWidth:28},2:{halign:'center'},3:{halign:'center'},4:{halign:'center'},5:{halign:'center',fontStyle:'bold'},6:{halign:'center'}},
+        alternateRowStyles:{fillColor:[250,247,240]}});
+    }
+    const bt=bestTimes();
+    if(bt.length){
+      let y=doc.lastAutoTable.finalY+20;
+      if(y>doc.internal.pageSize.getHeight()-140){ doc.addPage(); y=50; }
+      doc.setFontSize(12);doc.setFont('helvetica','bold');doc.setTextColor(155,28,28);doc.text('Diez mejores tiempos',40,y);
+      doc.autoTable({startY:y+8,head:[['N°','Galpón','Color','Peso','Tiempo']],
+        body:bt.map(r=>[r.orden,r.galpon,r.color||'',pesoCompact(r),secsToMMSS(r.tiempo)]),
+        styles:{fontSize:8,cellPadding:4},headStyles:{fillColor:[29,78,216],textColor:255,halign:'center'},
+        columnStyles:{0:{halign:'center'},4:{halign:'center',fontStyle:'bold'}},
+        alternateRowStyles:{fillColor:[240,245,255]}});
+    }
+    await savePdf(doc,`resumen-${(e.name||'evento').replace(/\s+/g,'_')}.pdf`);
+  }
+
+  // ============================================================
+  //  MODAL
+  // ============================================================
+  function openModal(title, bodyHtml, onSave){
+    closeModal();
+    const d=document.createElement('div');
+    d.id='modal';
+    d.className='fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40';
+    d.innerHTML=`<div class="card w-full max-w-md p-5">
+      <div class="flex items-center justify-between mb-4"><h3 class="font-bold">${esc(title)}</h3><button id="mClose" class="text-gray-400 hover:text-gray-700 text-xl leading-none">&times;</button></div>
+      <div id="mBody">${bodyHtml}</div>
+      <div class="flex justify-end gap-2 mt-5"><button id="mCancel" class="btn btn-ghost px-4 py-2">Cancelar</button><button id="mSave" class="btn btn-primary px-4 py-2">Guardar</button></div>
+    </div>`;
+    document.body.appendChild(d);
+    $('#mClose').onclick=closeModal; $('#mCancel').onclick=closeModal;
+    d.addEventListener('mousedown',ev2=>{ if(ev2.target===d) closeModal(); });
+    $('#mSave').onclick=async()=>{ await onSave(); };
+  }
+  function closeModal(){ const d=$('#modal'); if(d) d.remove(); }
+
+  window.__derbyLogout = logout;
+})();
+</script>
+</body>
+</html>
