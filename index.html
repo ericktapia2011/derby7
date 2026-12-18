@@ -1032,13 +1032,13 @@
       startY:85,
       head:[['N°','Código · Galpón · Color','Peso','Monto']],
       body,
-      styles:{fontSize:9,cellPadding:5,lineColor:[225,214,190],lineWidth:0.5},
+      styles:{fontSize:9,cellPadding:5,lineColor:[232,226,216],lineWidth:0.5},
       headStyles:{fillColor:[155,28,28],textColor:255,fontSize:9},
-      columnStyles:{0:{halign:'center',cellWidth:34},2:{halign:'center',cellWidth:120},3:{halign:'right',fontStyle:'bold',cellWidth:72}},
+      columnStyles:{0:{halign:'center',cellWidth:34,fontStyle:'bold',textColor:[155,28,28]},2:{halign:'center',cellWidth:120},3:{halign:'right',fontStyle:'bold',cellWidth:72}},
       didParseCell:(data)=>{
         if(data.section==='body'){
           const grp=Math.floor(data.row.index/2);
-          data.cell.styles.fillColor = (grp%2===0) ? [250,211,76] : [255,246,209];
+          data.cell.styles.fillColor = (grp%2===0) ? [255,255,255] : [250,247,240];
         }
       },
       didDrawPage:()=>{
