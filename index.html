@@ -1019,24 +1019,38 @@
     const logo=await getLogo();
     const {jsPDF}=window.jspdf; const doc=new jsPDF({unit:'pt',format:'a4'});
     pdfHeader(doc,e,'PELEAS PACTADAS',logo);
-    const body=S.peleas.map(p=>[p.orden,
-      `${p.a.galpon}${p.a.placa?'\n'+p.a.placa:''}`, p.a.color||'', pesoCompact(p.a),
-      `${p.b.galpon}${p.b.placa?'\n'+p.b.placa:''}`, p.b.color||'', pesoCompact(p.b),
-      'S/ '+fmtMoney(p.total)]);
+    const galloDet=g=>`${g.galpon||''}${g.placa?' – '+g.placa:''}${g.color?'  ·  '+g.color:''}`;
+    const body=[];
+    S.peleas.forEach(p=>{
+      body.push([
+        {content:p.orden, rowSpan:2, styles:{valign:'middle',halign:'center',fontStyle:'bold',fontSize:12}},
+        galloDet(p.a), pesoTxt(p.a), 'S/ '+fmtMoney(p.apuestaA||0)
+      ]);
+      body.push([ galloDet(p.b), pesoTxt(p.b), 'S/ '+fmtMoney(p.apuestaB||0) ]);
+    });
     doc.autoTable({
       startY:85,
-      head:[['N°','Galpón A','Color A','Peso A','Galpón B','Color B','Peso B','Monto']],
+      head:[['N°','Código · Galpón · Color','Peso','Monto']],
       body,
-      styles:{fontSize:8,cellPadding:4},
-      headStyles:{fillColor:[155,28,28],textColor:255,halign:'center'},
-      columnStyles:{0:{halign:'center',fontStyle:'bold',cellWidth:26},3:{halign:'center'},6:{halign:'center'},7:{halign:'right',fontStyle:'bold'}},
-      alternateRowStyles:{fillColor:[250,247,240]},
-      didDrawPage:()=>{ doc.setFontSize(8); doc.setTextColor(150); doc.text('DERBY7 · Sistema de Combates',40,doc.internal.pageSize.getHeight()-20); doc.text('Página '+doc.internal.getNumberOfPages(),doc.internal.pageSize.getWidth()-80,doc.internal.pageSize.getHeight()-20); }
+      styles:{fontSize:9,cellPadding:5,lineColor:[225,214,190],lineWidth:0.5},
+      headStyles:{fillColor:[155,28,28],textColor:255,fontSize:9},
+      columnStyles:{0:{halign:'center',cellWidth:34},2:{halign:'center',cellWidth:120},3:{halign:'right',fontStyle:'bold',cellWidth:72}},
+      didParseCell:(data)=>{
+        if(data.section==='body'){
+          const grp=Math.floor(data.row.index/2);
+          data.cell.styles.fillColor = (grp%2===0) ? [250,211,76] : [255,246,209];
+        }
+      },
+      didDrawPage:()=>{
+        const H=doc.internal.pageSize.getHeight(), W=doc.internal.pageSize.getWidth();
+        doc.setFont('helvetica','normal'); doc.setFontSize(8); doc.setTextColor(150);
+        doc.text('DERBY7 - Sistema web diseñado por el Ing. Erick Tapia - www.derby7.com',40,H-20);
+        doc.text('Página '+doc.internal.getNumberOfPages(),W-80,H-20);
+      }
     });
-    const total=S.peleas.reduce((s,p)=>s+(p.total||0),0);
     let y=doc.lastAutoTable.finalY+16;
     doc.setFontSize(10); doc.setFont('helvetica','bold'); doc.setTextColor(0);
-    doc.text(`Total de peleas: ${S.peleas.length}        Total apostado: S/ ${fmtMoney(total)}`,40,y);
+    doc.text(`Total de peleas: ${S.peleas.length}`,40,y);
     await savePdf(doc,`peleas-pactadas-${(e.name||'evento').replace(/\s+/g,'_')}.pdf`);
   }
   async function exportResumenPDF(){
